@@ -1,6 +1,6 @@
 # swu-checkin-fixed
 
-西南大学**每日查寝自动签到**脚本：自动提交当日宿舍打卡，定时任务跑在 GitHub Actions 上。
+西南大学**每日查寝打卡**自动脚本（学工平台版）。
 
 > ⚠️ 本项目仅供**学习交流与技术研究**，请勿用于违反校规校纪、法律法规的用途。使用产生的一切后果由使用者自行承担，详见文末 [免责声明](#免责声明)。
 
@@ -8,153 +8,66 @@
 
 ## 📅 状态变更记录
 
-### 🔴 2026-12-02 · 统一认证失效，临时改用 token
+### 🔴 2026-12-28 · 查寝打卡迁移到学工平台
 
-学校统一身份认证（西大 2.0 认证）登录链路故障：
+学校的查寝打卡已从 `of.swu.edu.cn` 迁移到 **学工平台**（`ehallxgdt.swu.edu.cn`）：
 
-```
-of.swu.edu.cn 生成的 redirect_uri 带 :443
-        ↓
-uaaap.swu.edu.cn 拒绝 → 「未认证授权的服务」
-```
+- 旧接口 `of.swu.edu.cn/.../cqtj/getTransitionByToday` 现在返回空（`records: []`）
+- 新入口：`https://ehallxgdt.swu.edu.cn/xsfwdt/sys/swmcqdkappswu/*default/index.do#/jrqd`
+- 新接口：`MobileJrqdController/getKqInfo.do`、`MobileJrqdController/addKqInfo.do`
+- 旧 `of.swu.edu.cn` 那套（`check_in.py`）**保留但已不适用**
 
-表现为 `verify()` 能通过，但拿不到 `fighter-auth-token`，打卡流程走不完。
-当时临时改为「扫码获取 token → 用 token 直接打卡」。
-
-### ✅ 2026-12-03 · 登录已恢复，改回账号密码优先
-
-实测学校联邦登录已恢复：
+**新脚本：`xgdt_checkin.py`**
 
 ```
-✅ check_login_status.py  → 联邦登录已恢复
-✅ verify()               → 通过
-✅ get_token()            → 成功拿到 token
+账号密码 → uaaap CAS 登录 → 拿 ehallxgdt ticket
+  → 有头 Chrome 打开 ticket（自动登录）
+  → 打开查寝打卡页
+  → 页面内调用 getKqInfo / addKqInfo
 ```
 
-**当前策略：优先账号密码登录，token 仅作备用。**
+> **为什么必须用浏览器**：学工平台有瑞数 WAF（412），Python 直接请求会被拦（连 cookie + token 重放都是 400），只有在真实浏览器里（页面上下文 XHR）才能通过。
 
-| 情况 | 脚本行为 |
-|---|---|
-| 配置了 `SWU_USERNAME` / `SWU_PASSWORD` | **优先用账号密码登录**（不会过期，最可靠）|
-| 账号密码登录失败 | 自动回退使用 `SWU_TOKEN`（若已配置）|
-| 两者都不可用 | 返回码 `3` / `6`，Actions 变红提醒 |
+### ✅ 2026-12-03 · 统一认证登录恢复
 
-### ⚠️ 使用须知（重要）
+之前 12-02 的「未认证授权的服务」是学校侧的临时故障，已恢复。
 
-1. **token 有效期很短** —— 实测约 **2 小时**（2026-12-02 19:40 获取 → 当天 21:02 仍可用 → 22:02 已失效）。因此 token 只适合应急，**日常请用账号密码方式**。
-2. **请自行检查当天是否打卡成功** —— 建议每天看一眼 GitHub Actions 运行日志（或学校 App 的打卡记录），确认当日出现「签到成功」。**本项目不对打卡结果负责。**
-3. token 失效时日志会显示「登录凭证已失效」（返回码 `6`），Actions 会变红提醒，重新扫码获取即可。
-4. 学校系统随时可能再次改版导致本项目失效，届时请以学校官方通知为准。
+### 🔴 2026-12-02 · 统一认证失效，曾临时改用 token
+
+学校统一身份认证登录链路故障，曾临时改为「钉钉扫码取 token → 跳过登录打卡」（`SWU_TOKEN`）。
+token 实测只有约 2 小时有效；现已不需要。
 
 ---
 
-## 目录
+## 使用须知（重要）
 
-- [重要变更](#-重要变更2026-12-02)
-  - [✅ 2026-12-03 更新：学校登录已恢复](#-2026-12-03-更新学校登录已恢复)
-  - [⚠️ 使用须知](#️-使用须知重要)
-- [功能特性](#功能特性)
-- [最近更新](#最近更新)
-- [工作原理](#工作原理)
-- [快速开始](#快速开始)
-  - [方式一：GitHub Actions 定时打卡（推荐）](#方式一github-actions--cron-joborg-定时打卡推荐)
-  - [方式二：本地运行](#方式二本地运行调试--手动打卡)
-  - [方式三：扫码获取 token（备用）](#方式三扫码获取-token️-备用方案)
-- [Fork 复用时必须修改的地方](#-fork--复用时必须修改的地方)
-- [返回码](#返回码)
-- [常见问题](#常见问题)
-- [文件说明](#文件说明)
-- [项目来源](#项目来源)
-- [免责声明](#免责声明)
-
----
-
-## 功能特性
-
-| 能力 | 说明 |
-|---|---|
-| **账号密码登录** | SWU 统一身份认证联邦登录（`of` → `uaaap` → `idm`），**主方案** |
-| **Token 打卡** | 用 `fighter-auth-token` 直接打卡、跳过登录，**备用方案**（仅约 2 小时有效）|
-| 自动打卡 | 查询今日任务 → 自动填宿舍定位 → 提交签到 |
-| **坐标校验** | 提交前调 `cqlc/verify` 确认坐标在签到范围内，不在则回退默认坐标 |
-| 打卡时段 | 21:00–23:30（代码内置 `qdsj = ["21:00", "23:30"]`）|
-| 幂等去重 | 今日已签到直接返回，重复触发无副作用 |
-| 定时触发 | GitHub Actions + cron-job.org 外部触发（比 Actions 自带 `schedule` 准时）|
-| 失败告警 | 返回码 `3` / `4` / `6` 时退出码非 0，Actions 会变红 |
-| 接口兼容 | 按 `prop` 字段名取值，学校接口改版不影响 |
-
-## 最近更新
-
-### 2026-12-03 · 学校登录恢复，账号密码改回主方案
-
-- 实测学校联邦登录已恢复（`verify()` / `get_token()` 均正常）
-- **脚本改为优先账号密码登录**，`SWU_TOKEN` 仅作登录失败时的回退
-- 失败时退出码非 0，避免 Actions「绿色但没打卡」
-- 修正 token 有效期结论：实测约 **2 小时**（此前估算有误）
-
-### 2026-12-02 · 统一认证失效，曾临时改为扫码 token
-
-学校统一认证故障期间新增 **token 打卡**能力：
-
-- 支持环境变量 `SWU_TOKEN` / Secret `SWU_TOKEN`
-- 有 token 时完全跳过登录，直接查任务、提交打卡
-- token 失效时返回码 `6`，提示重新扫码
-- 新增辅助工具 `get_token_from_browser.py`（扫码后自动读取 token）
-- 提交前增加**坐标校验**：调 `cqlc/verify` 确认坐标落在签到范围内，不在则自动回退到默认坐标
-
-### 2026-11-30 · 修复 `getDormitory` 接口变更引发的崩溃
-
-学校接口返回结构发生变化：
-
-| | `columnList` 结构 |
-|---|---|
-| **旧版** | 3 项：`[坐标对象(含 latitude/longitude), qsqddd, qdbj]` |
-| **新版** | 2 项：`[{prop:"qsqddd", value:"..."}, {prop:"qdbj", value:"300米"}]`，**不再返回经纬度** |
-
-原代码硬编码下标 `dormitory[0]/[1]/[2]`，接口一变就直接 `IndexError: list index out of range`。
-
-**修复方式**：按 `prop` 字段名取值；字段缺失用默认值；坐标缺失时用北碚校区中心点 `29.8200, 106.4280` 兜底。
+1. **请自行检查当天是否打卡成功** —— 建议每天看一眼 GitHub Actions 运行日志（或学校 App 的打卡记录），确认当日出现「打卡成功」。**本项目不对打卡结果负责。**
+2. 打卡时段为 **21:00–23:30**（学工平台 `CONFIG_INFO` 里返回）。
+3. 学校系统随时可能再次改版导致本项目失效，届时请以学校官方通知为准。
+4. 脚本依赖本机/CI 里的 **Chrome/Chromium**，且需要图形环境（Actions 里用 `xvfb-run`）。
 
 ## 工作原理
 
-### 主方案（账号密码登录，推荐）
-
 ```
-GitHub Actions 每天定时执行
-        ↓
-of.swu.edu.cn → 获取 state
-  → uaaap.swu.edu.cn（带 federalEnable=true）→ 302 到 idm.swu.edu.cn
-  → 提取动态 random 密钥 / goto / SunQueryParamsString
-  → 获取验证码（ddddocr OCR）
-  → strEnc() 3DES 加密账号密码 → POST 登录
-  → 跟随重定向获取 uaaap 签发的 ST
-  → exchange-token 换取 fighter-auth-token
-        ↓
-查今日任务 → 坐标校验（cqlc/verify）→ 提交打卡
-```
-
-### 备用方案（token 打卡）
-
-```
-钉钉扫码登录 of.swu.edu.cn
-        ↓
-浏览器 localStorage 得到 access_token（即 fighter-auth-token）
-        ↓
-配置到 Secret: SWU_TOKEN（约 2 小时有效）
-        ↓
-脚本跳过登录 → 查今日任务 → 坐标校验 → 提交打卡
+[1] uaaap.swu.edu.cn/cas/login?service=ehallxgdt...&federalEnable=true
+      → idm.swu.edu.cn 登录页（随机密钥 + 验证码）
+      → strEnc 加密账号密码 → POST /am/UI/Login
+      → 跟随重定向 → 得到 ehallxgdt 的 ticket
+[2] 有头 Chrome 打开 ticket URL → 自动登录学工平台
+[3] 打开查寝页：/xsfwdt/sys/swmcqdkappswu/*default/index.do#/jrqd
+[4] 页面内 XHR：
+      POST .../MobileJrqdController/getKqInfo.do  data={}
+        → DD_LIST（打卡地点 + 经纬度 + 允许范围）
+        → CONFIG_INFO（打卡时段、IN_TIME）
+        → QD_INFO（HAS_QD / 打卡时间 / 地点）
+      POST .../MobileJrqdController/addKqInfo.do
+        data={"DDDM":"地点代码","QDDZ":"地点","JDZB":"经度","WDZB":"纬度"}
+[5] 再次 getKqInfo 确认 HAS_QD=1
 ```
 
 ## 快速开始
 
-> **当前状态**：学校账号密码登录已恢复（2026-12-03 实测），推荐使用 **方式一（GitHub Actions 全自动）**。
-> 扫码 token 方式（方式三）**仅作应急备用** —— 它只有约 2 小时有效期。
-
-### 方式一：GitHub Actions + cron-job.org 定时打卡（推荐）
-
-配一次之后全自动，每天 21:05 / 22:05 / 23:05 自动登录并打卡，不需要任何人工操作。
-
-> 为什么不用 GitHub 自带的 `schedule`？实测它的定时触发很不稳定（常延迟数十分钟甚至漏触发）。改用 cron-job.org 准时调用 GitHub API 触发 `workflow_dispatch`。
+### 方式一：GitHub Actions + cron-job.org（推荐）
 
 #### Step 1 · 把仓库推到你的 GitHub
 
@@ -166,28 +79,16 @@ Fork 本仓库，或新建自己的仓库后推送。
 
 | 名称 | 值 | 必需 |
 |------|-----|------|
-| `SWU_USERNAME` | 学号 | ✅ 必填 |
-| `SWU_PASSWORD` | 密码 | ✅ 必填 |
-| `SWU_TOKEN` | 16 位 token | 可选（备用，见方式三）|
+| `SWU_USERNAME` | 学号 | ✅ |
+| `SWU_PASSWORD` | 密码 | ✅ |
 
-> 脚本**优先用账号密码登录**；只有登录失败时才回退使用 `SWU_TOKEN`（如果配了）。
+> 不再需要 `SWU_TOKEN`。
 
 #### Step 3 · 生成 Personal Access Token
 
-用于让 cron-job.org 调用 GitHub Actions API。
-
-推荐使用 **Fine-grained token**：
-
-1. https://github.com/settings/tokens → `Generate new token` → **Fine-grained tokens**
-2. Repository access → `Only select repositories` → 只选本仓库
-3. Permissions → Repository permissions → **Actions: Read and write**
-4. 有效期建议 90 天
-
-> ⚠️ 不要把 token 发到公开场合（截图、issue、群聊）。一旦泄露立刻到 https://github.com/settings/tokens 撤销重建。
+用于让 cron-job.org 调用 GitHub Actions API（Fine-grained token，仅本仓库，权限 `Actions: Read and write`）。
 
 #### Step 4 · 创建 cron-job.org 任务
-
-在 [cron-job.org](https://cron-job.org) 新建任务：
 
 | 配置项 | 值 |
 |---|---|
@@ -199,38 +100,25 @@ Fork 本仓库，或新建自己的仓库后推送。
 
 **频率建议：每天 21:05、22:05、23:05 各触发一次（北京时间）**
 
-- 整点（21:00）学校服务器并发高，容易打卡失败，错开几分钟成功率更高
-- 多次触发不怕重复：脚本幂等（返回码 `2` = 今日已签到，自动跳过）
-
-如果时区设成 UTC，需要换算：北京时间 21:05 / 22:05 / 23:05 = UTC 13:05 / 14:05 / 15:05。
-
 #### Step 5 · 验证
 
-推荐在 **GitHub Actions 页面**验证：
-
-- 打开仓库的 `Actions` 标签 → 查看最新运行日志
-- 或命令行：`gh run list -R 你的用户名/swu-checkin-fixed -L 5`
-
-成功时日志显示：
+在 GitHub Actions 页面看运行日志：
 
 ```
-已从环境变量读取账号密码。
-[坐标校验] (29.820000, 106.428000) ✅ 在范围内 当前在签到范围内
-签到成功。
+开始执行学工平台查寝打卡...
+返回码: 2
+今日已打卡（2026-12-28 22:46:29，李园1舍）
 ```
 
-> **关于 cron-job.org 的「测试运行」按钮**
->
-> GitHub 的 `dispatches` 接口按规范返回 **204 No Content（空响应体）**，cron-job.org 的测试运行功能读不到内容，可能提示「无法验证您的测试运行请求」。**这不影响实际定时触发**——只要 Actions 里有新运行记录，就说明触发成功。
->
-> 另外，GitHub 对**未认证**请求按 IP 限流 60 次/小时（带 token 是 5000 次/小时），用浏览器直接打开 API 地址会很快耗尽额度并返回 403，属正常现象。
+> **关于 cron-job.org 的「测试运行」按钮**：GitHub 的 `dispatches` 接口返回 **204 No Content（空响应体）**，cron-job.org 的测试运行读不到内容，可能提示「无法验证您的测试运行请求」。**不影响实际触发**——看 Actions 里有新运行记录即可。
 
-### 方式二：本地运行（调试 / 手动打卡）
+### 方式二：本地运行
 
 #### 环境要求
 
-- Python 3.8+（CI 使用 3.11）
-- 依赖见 [`requirements.txt`](requirements.txt)：`requests` + `ddddocr`
+- Python 3.8+（依赖：`requests`、`ddddocr`、`websocket-client`）
+- **Chrome / Chromium**（脚本会启动有头 Chrome）
+- Windows 上直接跑；Linux 无显示器时用 `xvfb-run -a python xgdt_checkin.py`
 
 #### 安装依赖
 
@@ -245,8 +133,6 @@ python -m venv .venv
 ```bash
 pip install -r requirements.txt
 ```
-
-> macOS / Linux 用 `source .venv/bin/activate`
 
 #### 设置环境变量
 
@@ -263,144 +149,89 @@ export SWU_PASSWORD="你的密码"
 #### 运行
 
 ```bash
-python check_in.py
+python xgdt_checkin.py
 ```
 
-返回码含义见[返回码](#返回码)。
+Windows 也可以双击 `run_checkin.bat`（读环境变量）。
 
-#### 只验证账号密码（不打卡）
+#### 只检查登录是否正常
 
 ```bash
 python -c "from verify import verify; print(verify('学号', '密码'))"
 ```
 
-`verify()` 只走到 idm 登录成功为止（不换 token、不打卡）：成功返回响应对象，失败返回 `None`。
+### 方式三：旧版（已不适用，仅参考）
 
-> 注意：**`verify()` 通过 ≠ 能打卡**。统一认证可能正常，但换取 token 的环节故障（2026-12 初就是这个情况）。
+`check_in.py` 调用的是 `of.swu.edu.cn` 的旧查寝接口（`cqtj/getTransitionByToday`），
+**2026-12-28 起不再返回任务**，仅保留作参考。
+`get_token_from_browser.py` / `get_token.bat` / `check_login_status.py` 同样属于旧流程。
 
-#### 检查学校登录是否恢复
+## 返回码（xgdt_checkin.py）
 
-```bash
-python check_login_status.py
+| 代码 | 含义 |
+|------|------|
+| `0` | 当前不在打卡时间段（21:00–23:30）|
+| `1` | 打卡成功 |
+| `2` | 今日已打卡 |
+| `3` | 登录失败（账号密码/验证码）|
+| `4` | 网络或浏览器错误 |
+| `6` | 会话失效（打开学工平台超时）|
+
+`check_in.py`（旧）返回码：0 无任务 / 1 成功 / 2 已签到 / 3 账号错误 / 4 网络错误 / 5 请假 / 6 token 失效。
+
+## 常见问题
+
+**Q：为什么今天返回「当前不在打卡时间段」？**
+学校打卡时段是 21:00–23:30，没到点或已过点。
+
+**Q：日志显示「今日已打卡」**
+正常（返回码 2），不用再打。
+
+**Q：本地遇到空白页 / 打不开学工平台**
+学工平台有 WAF，**无头 Chrome 会被拦成空白页**，必须用有头模式；Linux 下用 `xvfb-run`。
+
+**Q：找不到 Chrome**
+装 Chrome/Chromium，或设置 `CHROME_PATH` 环境变量指向可执行文件。
+
+**Q：账号密码登录失败**
+确认密码正确；脚本用 ddddocr 识别 idm 验证码，重跑一次通常能过。
+
+**Q：GitHub Actions 上 Chrome 能用吗？**
+可以。workflow 里已装 `xvfb`，用 `xvfb-run -a python xgdt_checkin.py` 启动 Chrome（runner 自带 Chrome）。
+
+**Q：打卡地点/经纬度从哪来？**
+来自 `getKqInfo.do` 返回的 `DD_LIST`（学校记录的你的住宿地点、经纬度与允许范围），脚本直接取第一个地点提交。
+
+**Q：想改时间？**
+改 cron-job.org 的触发时间即可。
+
+## 文件说明
+
 ```
-
-- 退出码 `0` = 联邦登录正常
-- 退出码 `1` = 学校侧异常
-
-### 方式三：扫码获取 token（⚠️ 备用方案）
-
-> ⚠️ **仅当学校统一认证再次故障、账号密码登录不可用时才用这个。**
->
-> 实测 token 有效期**只有约 2 小时**（2026-12-02 19:40 获取 → 21:02 仍可用 → 22:02 已失效），
-> 每天都要重新扫码，**不适合作为日常方案**。
-
-#### 1. 获取 token
-
-**Windows：双击 `get_token.bat`**（会弹出独立 Chrome，扫码后自动读取）
-
-**其它方式：手动复制**
-
-1. 浏览器打开 https://of.swu.edu.cn，点「登录」→ 钉钉扫码
-2. 按 `F12` → `Application`（应用）→ `Local Storage` → `https://of.swu.edu.cn`
-3. 找 key **`access_token`**，复制它的值（16 位字符）
-
-#### 2. 本地使用
-
-```powershell
-$env:SWU_TOKEN = "你复制的token"
-python check_in.py
+├── xgdt_checkin.py             # 【新】学工平台查寝打卡主程序
+├── capture_xgdt.py             # 抓包工具：打开学工平台记录接口（调试用）
+├── check_in.py                 # 【旧】of.swu.edu.cn 查寝打卡（已不适用）
+├── get_info.py                 # CAS 登录链（uaaap→idm）+ 信息查询（新脚本复用）
+├── verify.py                   # 仅验证账号密码
+├── des.py                      # 3DES 加密实现（strEnc）
+├── get_token_from_browser.py   # 【旧】扫码取 token
+├── check_login_status.py       # 【旧】检测 of.swu 登录是否恢复
+├── get_token.bat / run_checkin.bat
+├── requirements.txt
+└── .github/workflows/
+    └── checkin.yml             # GitHub Actions（xvfb + Chrome + xgdt_checkin.py）
 ```
-
-> 只配 `SWU_TOKEN` 时脚本会跳过登录直接打卡；如果同时配了账号密码，会优先用账号密码。
-
-#### 3. 配成 Secret（应急）
-
-```bash
-gh secret set SWU_TOKEN -R 你的用户名/swu-checkin-fixed -b "你的token"
-```
-
-或网页：`Settings → Secrets and variables → Actions → New repository secret`，名称填 `SWU_TOKEN`。
-
-> token 失效后日志会显示「登录凭证已失效」，重新扫码获取并更新 Secret 即可。
 
 ## 📌 Fork / 复用时必须修改的地方
 
 | 位置 | 改成什么 |
 |---|---|
 | cron-job.org 任务里的 URL | `https://api.github.com/repos/你的用户名/swu-checkin-fixed/...` |
-| GitHub Secrets | `SWU_TOKEN`（推荐）<br>或 `SWU_USERNAME` / `SWU_PASSWORD` |
+| GitHub Secrets | `SWU_USERNAME` / `SWU_PASSWORD` |
 | 命令行里的 `-R` 参数 | `你的用户名/swu-checkin-fixed` |
-| 本地辅助脚本 `get_token.bat` / `run_checkin.bat` | 里面的 **Python 路径** |
+| `run_checkin.bat` | 里面的 **Python 路径** |
 
 > 本文档示例里出现的 `rebornnight` 是作者账号，**复用时请换成你自己的 GitHub 用户名**。
-
-## 返回码
-
-| 代码 | 含义 |
-|------|------|
-| `0` | 今日暂无签到任务 |
-| `1` | 签到成功 |
-| `2` | 今日已签到，无需重复 |
-| `3` | 账号或密码验证失败 |
-| `4` | 连接错误或请求超时 |
-| `5` | 请假中，请检查是否有打卡任务 |
-| `6` | 登录凭证（token）已失效，请重新扫码获取 |
-
-> 对应 `check_in()` 的返回值；直接运行 `python check_in.py` 会打印对应文案。
-
-## 常见问题
-
-**Q：日志显示「今日暂无签到任务」**
-还没到打卡时段（21:00–23:30），学校尚未生成当日任务。到点后再跑即可。
-
-**Q：返回码 6 / 「登录凭证已失效」**
-只有配置了 `SWU_TOKEN` 才会出现。token 实测约 **2 小时**就过期，重新扫码获取新 token 并更新 Secret 即可。
-**日常不需要理会** —— 只要配了账号密码，脚本会优先用账号密码，不会走到 token。
-
-**Q：账号密码明明是对的，为什么打卡失败？**
-先跑 `python check_login_status.py`：
-- 退出码 `0` → 登录正常，问题可能出在坐标或任务状态，看日志里的 `[坐标校验]` 行
-- 退出码 `1` → 学校侧又改了，可临时用 token 方式应急
-
-**Q：为什么不能全自动（不用扫码）？**
-**现在已经是全自动了** —— 账号密码方式不需要扫码。扫码只是 2026-12-02 登录故障期间的临时方案。
-
-**Q：返回码 4（连接错误 / 超时）**
-本地先确认能访问 `of.swu.edu.cn` 且未开代理；GitHub Actions 场景多为美国 Runner 连不上校园网。
-
-**Q：Actions 显示成功，但其实今天没打卡？**
-- 若日志是「今日已签到，无需重复操作」→ 正常（返回码 `2`）
-- 若日志是「登录凭证已失效」→ 说明旧版本脚本没有正确退出，现已修复（返回码 `6` 会让 Actions 变红）
-
-**Q：cron-job.org 点「测试运行」报「无法验证」**
-见 [Step 5](#step-5--验证) 的说明：GitHub 返回 204 空响应导致，**不影响定时触发**，以 Actions 运行记录为准。
-
-**Q：定时任务没触发**
-检查 cron-job.org 的时区与频率；确认 PAT 未过期、具备 `Actions: Read and write` 权限。
-
-**Q：`getDormitory` 又改结构了怎么办**
-代码已改为按 `prop` 字段名取值，字段缺失有默认值。若学校新增/重命名字段，只需在 `by_prop` 里补映射即可。
-
-**Q：坐标校验提示「不在范围内」怎么办**
-说明默认坐标不适用。可把 `check_in.py` 里的 `DEFAULT_LAT` / `DEFAULT_LNG` 改成你宿舍附近的坐标（可在宿舍信息接口的 `qsqddd` 地址基础上微调）。
-
-## 文件说明
-
-```
-├── check_in.py                 # 主入口：签到主逻辑 + 坐标校验 + 返回码映射
-├── get_info.py                 # 登录链（uaaap→federal→idm）+ token 兑换 + 信息查询
-├── verify.py                   # 仅验证账号密码（登录链同上，不换 token）
-├── des.py                      # 3DES 加密实现（strEnc），对应前端 JS 逻辑
-├── get_token_from_browser.py   # 扫码后自动读取 token（CDP 接管浏览器）— 备用
-├── check_login_status.py       # 检测学校登录是否恢复
-├── get_token.bat               # Windows：双击 → 扫码取 token → 自动打卡（备用）
-├── run_checkin.bat             # Windows：双击 → 用已有 token 打卡（备用）
-├── requirements.txt            # Python 依赖（requests + ddddocr）
-└── .github/workflows/
-    └── checkin.yml             # GitHub Actions 签到任务（workflow_dispatch）
-```
-
-> Windows 用户只需要两个 `.bat`：首次双击 `get_token.bat` 扫码，之后每天双击 `run_checkin.bat`。
 
 ## 项目来源
 
@@ -413,5 +244,5 @@ gh secret set SWU_TOKEN -R 你的用户名/swu-checkin-fixed -b "你的token"
 3. 本项目涉及自动登录与打卡操作，请合理使用，不建议代替本人真实出勤行为。
 4. 作者不对因使用本项目而造成的任何直接或间接损失负责，亦不对第三方修改、二次分发后的版本负责。
 5. 作者**不负责本项目的后续维护与使用支持**；本项目按「现状」提供，如因学校系统升级、接口变更等导致失效，请使用者自行处理。
-6. **token 有效期由学校服务器控制，本项目无法预知，也不对 token 的失效时间作任何保证。** 使用者应自行确认每日是否打卡成功（建议每天查看 Actions 运行日志或学校 App 的打卡记录）；因 token 过期、学校改版等原因导致的打卡失败，作者不承担任何责任。
+6. 打卡结果以学校系统记录为准；请自行确认每日是否打卡成功，作者不对打卡结果负责。
 7. 使用本项目即视为同意以上条款；不同意请勿使用。
