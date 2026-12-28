@@ -98,7 +98,7 @@ def target_worker(port, target):
                 p = msg.get('params', {})
                 req = p.get('request', {})
                 rtype = p.get('type')
-                if rtype in ('XHR', 'Fetch', 'Document') or True:
+                if rtype in ('XHR', 'Fetch', 'Document'):
                     with lock:
                         captured.append((
                             time.strftime('%H:%M:%S'), tid, req.get('method'),

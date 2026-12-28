@@ -7,7 +7,8 @@ captcha.png
 *.html
 .DS_Store
 
-# 登录凭证缓存（含 token，禁止提交）
+# 登录凭证缓存与本地抓包输出（含 token / ticket，禁止提交）
 .token_cache
+capture_*.json
 run_checkin.bat
 get_token.bat

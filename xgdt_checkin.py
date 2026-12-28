@@ -40,6 +40,9 @@ APP_BASE = 'https://ehallxgdt.swu.edu.cn/xsfwdt/sys/swmcqdkappswu'
 JRQD_URL = APP_BASE + '/*default/index.do#/jrqd'
 API_BASE = '/xsfwdt/sys/swmcqdkappswu'
 
+DEFAULT_LOGIN_ATTEMPTS = 3
+DEFAULT_CHECKIN_ATTEMPTS = 2
+
 CHROME_CANDIDATES = [
     r'C:\Program Files\Google\Chrome\Application\chrome.exe',
     r'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe',
@@ -60,8 +63,8 @@ def find_chrome():
 
 
 # ── 1) uaaap CAS 登录，拿 ehallxgdt 的 ticket ──────────────────────
-def cas_ticket(username, password, timeout=20):
-    """返回带 ticket 的回调 URL（打开即登录学工平台）。失败抛异常。"""
+def _cas_ticket_once(username, password, timeout=20):
+    """单次 CAS 登录尝试，返回带 ticket 的回调 URL。失败抛异常。"""
     s = requests.Session()
     s.headers.update({'User-Agent': UA})
     s.trust_env = False
@@ -80,6 +83,9 @@ def cas_ticket(username, password, timeout=20):
         raise RuntimeError('未到达 idm 登录页（可能登录链又变了）')
 
     code = _solve_captcha(s, 'https://idm.swu.edu.cn', timeout)
+    if not code:
+        raise RuntimeError('验证码识别为空')
+
     data = {
         'IDToken1': strEnc(username, m_rnd.group(1), '', ''),
         'IDToken2': strEnc(password, m_rnd.group(1), '', ''),
@@ -94,7 +100,7 @@ def cas_ticket(username, password, timeout=20):
     r3 = s.post('https://idm.swu.edu.cn/am/UI/Login', data=data,
                 allow_redirects=False, timeout=timeout)
     if r3.status_code != 302:
-        raise RuntimeError('账号密码登录失败（HTTP %s）' % r3.status_code)
+        raise RuntimeError('账号密码或验证码登录失败（HTTP %s）' % r3.status_code)
 
     url = r3.headers.get('Location', '')
     for _ in range(12):
@@ -111,6 +117,20 @@ def cas_ticket(username, password, timeout=20):
     raise RuntimeError('登录成功但拿不到 ticket')
 
 
+def cas_ticket(username, password, timeout=20, max_attempts=DEFAULT_LOGIN_ATTEMPTS):
+    """带重试的 CAS 登录（避免偶发验证码 OCR 错字或网络抖动直接失败）。"""
+    last_exc = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return _cas_ticket_once(username, password, timeout=timeout)
+        except Exception as exc:
+            last_exc = exc
+            if attempt < max_attempts:
+                print('  [登录重试 %d/%d] %s' % (attempt, max_attempts, exc), flush=True)
+                time.sleep(1.5 * attempt)
+    raise last_exc
+
+
 # ── 2) 浏览器（CDP） ────────────────────────────────────────────────
 class Browser:
     def __init__(self, url, port=9345, headless=False, timeout=30):
@@ -121,7 +141,11 @@ class Browser:
         self.proc = None
         self.ws = None
         self._mid = 0
-        self._start(url)
+        try:
+            self._start(url)
+        except Exception:
+            self.close()
+            raise
 
     def _start(self, url):
         exe = find_chrome()
@@ -129,12 +153,16 @@ class Browser:
             raise RuntimeError('找不到 Chrome / Chromium')
         args = [
             exe, '--no-first-run', '--no-default-browser-check',
-            '--disable-popup-blocking', '--window-size=1280,900',
+            '--disable-popup-blocking', '--disable-dev-shm-usage',
+            '--remote-allow-origins=*', '--window-size=1280,900',
             '--remote-debugging-port=%d' % self.port,
-            '--user-data-dir=' + self.profile, url,
+            '--user-data-dir=' + self.profile,
         ]
+        if sys.platform.startswith('linux'):
+            args.append('--no-sandbox')
         if self.headless:
-            args.insert(1, '--headless=new')
+            args.append('--headless=new')
+        args.append(url)
         self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL)
         targets = self._get_json('/json')
@@ -156,6 +184,17 @@ class Browser:
                 time.sleep(0.5)
         return None
 
+    def _recv_id(self, mid, timeout=30):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            try:
+                m = json.loads(self.ws.recv())
+            except Exception:
+                continue
+            if m.get('id') == mid:
+                return m
+        raise TimeoutError('CDP 指令响应超时')
+
     def eval(self, expr, await_promise=True, timeout=30):
         self._mid += 1
         mid = self._mid
@@ -164,30 +203,37 @@ class Browser:
             'params': {'expression': expr, 'returnByValue': True,
                        'awaitPromise': await_promise},
         }))
-        t0 = time.time()
-        while time.time() - t0 < timeout:
-            try:
-                m = json.loads(self.ws.recv())
-            except Exception:
-                continue
-            if m.get('id') == mid:
-                r = m.get('result', {})
-                if 'exceptionDetails' in r:
-                    raise RuntimeError('JS 异常: ' + str(r['exceptionDetails'].get('text')))
-                return r.get('result', {}).get('value')
-        raise TimeoutError('页面脚本超时')
+        m = self._recv_id(mid, timeout=timeout)
+        r = m.get('result', {})
+        if 'exceptionDetails' in r:
+            raise RuntimeError('JS 异常: ' + str(r['exceptionDetails'].get('text')))
+        return r.get('result', {}).get('value')
 
     def navigate(self, url):
         self._mid += 1
-        self.ws.send(json.dumps({'id': self._mid, 'method': 'Page.navigate',
+        mid = self._mid
+        self.ws.send(json.dumps({'id': mid, 'method': 'Page.navigate',
                                  'params': {'url': url}}))
+        try:
+            self._recv_id(mid, timeout=10)
+        except TimeoutError:
+            pass
 
-    def wait_title(self, title, timeout=30):
+    def wait_ready(self, title, url_substr=None, timeout=30):
         t0 = time.time()
         while time.time() - t0 < timeout:
             try:
-                if (self.eval('document.title') or '').strip() == title:
-                    return True
+                info = self.eval(
+                    'JSON.stringify({t: document.title || "", r: document.readyState || "", u: location.href || ""})',
+                    await_promise=False,
+                    timeout=5,
+                )
+                if info:
+                    parsed = json.loads(info)
+                    t_ok = title in parsed.get('t', '').strip()
+                    u_ok = (not url_substr) or (url_substr in parsed.get('u', ''))
+                    if t_ok and u_ok and parsed.get('r') == 'complete':
+                        return True
             except Exception:
                 pass
             time.sleep(0.5)
@@ -216,34 +262,31 @@ class Browser:
 
 
 # ── 3) 页面内接口调用 ──────────────────────────────────────────────
-def _xhr(js_url, body, timeout=20):
-    """在页面上下文里发 XHR（会带上 cookie，并通过 WAF 的 JS）。返回解析后的 JSON。"""
+def _xhr(browser, js_url, body, timeout=20):
+    """在页面上下文里发 XHR（会带上 cookie，并通过 WAF 的 JS）。返回解析后的响应。"""
+    # 使用 JSON.stringify 把 JS 对象转成 JSON 字符串后再 encodeURIComponent，
+    # 否则 encodeURIComponent({...}) 会传出 "[object Object]"。
     expr = """new Promise(function(resolve){
       var x = new XMLHttpRequest();
       x.open('POST', %s);
       x.setRequestHeader('Content-Type','application/x-www-form-urlencoded;charset=UTF-8');
-      x.timeout = 15000;
+      x.timeout = %d;
       x.onload = function(){ resolve('OK:' + x.status + ':' + x.responseText) };
       x.onerror = function(){ resolve('ERR') };
       x.ontimeout = function(){ resolve('TIMEOUT') };
-      x.send('data=' + encodeURIComponent(%s));
-    })""" % (json.dumps(js_url), json.dumps(body))
-    raw = None
-    # 通过 Browser 实例注入（在外层包装）
-    return expr, raw
+      x.send('data=' + encodeURIComponent(JSON.stringify(%s)));
+    })""" % (json.dumps(js_url), int(timeout * 1000), json.dumps(body))
+    raw = browser.eval(expr, timeout=timeout + 5)
+    return _parse_xhr(raw)
 
 
 def get_kq_info(browser):
-    expr, _ = _xhr(API_BASE + '/MobileJrqdController/getKqInfo.do', {})
-    raw = browser.eval(expr, timeout=25)
-    return _parse_xhr(raw)
+    return _xhr(browser, API_BASE + '/MobileJrqdController/getKqInfo.do', {})
 
 
 def add_kq_info(browser, dddm, qddz, jdzb, wdzb):
     body = {'DDDM': dddm, 'QDDZ': qddz, 'JDZB': jdzb, 'WDZB': wdzb}
-    expr, _ = _xhr(API_BASE + '/MobileJrqdController/addKqInfo.do', body)
-    raw = browser.eval(expr, timeout=25)
-    return _parse_xhr(raw)
+    return _xhr(browser, API_BASE + '/MobileJrqdController/addKqInfo.do', body)
 
 
 def _parse_xhr(raw):
@@ -254,20 +297,28 @@ def _parse_xhr(raw):
     if raw == 'TIMEOUT':
         return {'ok': False, 'msg': '请求超时'}
     if raw.startswith('OK:'):
+        status = '?'
         try:
             status, text = raw[3:].split(':', 1)
             j = json.loads(text)
             return {'ok': j.get('code') in ('0', 0, '200', 200), 'msg': j.get('msg', ''),
                     'data': j.get('data'), 'http': status}
         except Exception as exc:
-            return {'ok': False, 'msg': '响应解析失败: %s' % exc, 'raw': raw[:300]}
+            return {'ok': False, 'msg': '响应解析失败(HTTP %s): %s' % (status, exc), 'raw': raw[:300]}
     return {'ok': False, 'msg': '未知响应', 'raw': raw[:200]}
 
 
+def _format_place(place):
+    """公开 Actions 日志默认隐藏具体宿舍地址；设 SHOW_LOCATION=1 可显示。"""
+    if os.getenv('SHOW_LOCATION', '').strip() == '1':
+        return place or '未知地点'
+    return '地点已隐藏'
+
+
 # ── 4) 主流程 ───────────────────────────────────────────────────────
-def check_in_xgdt(username, password, headless=False, timeout=30):
-    """学工平台查寝打卡。返回 (code, message, data)。"""
-    # 1) CAS ticket
+def _check_in_xgdt_once(username, password, headless=False, timeout=30):
+    """单次学工平台查寝打卡。返回 (code, message, data)。"""
+    # 1) CAS ticket（内部带验证码重试）
     try:
         ticket_url = cas_ticket(username, password, timeout=timeout)
     except Exception as exc:
@@ -278,22 +329,22 @@ def check_in_xgdt(username, password, headless=False, timeout=30):
         # 2) 浏览器打开 ticket → 自动登录
         browser = Browser(ticket_url, port=_free_port(), headless=headless,
                           timeout=timeout)
-        if not browser.wait_title('学工平台', timeout=30):
+        if not browser.wait_ready('学工平台', timeout=30):
             try:
-                cur = browser.eval('location.href') or ''
+                cur = browser.eval('location.href', await_promise=False) or ''
             except Exception:
                 cur = ''
             return 6, '打开学工平台超时（当前页：%s）' % cur[:80], None
 
         # 3) 打开查寝打卡页
         browser.navigate(JRQD_URL)
-        if not browser.wait_title('今日打卡', timeout=30):
+        if not browser.wait_ready('今日打卡', url_substr='swmcqdkappswu', timeout=30):
             try:
-                cur = browser.eval('location.href') or ''
+                cur = browser.eval('location.href', await_promise=False) or ''
             except Exception:
                 cur = ''
             return 4, '打开查寝页失败（当前页：%s）' % cur[:80], None
-        time.sleep(1.5)
+        time.sleep(1.0)
 
         # 4) 查今日状态
         info = get_kq_info(browser)
@@ -306,7 +357,7 @@ def check_in_xgdt(username, password, headless=False, timeout=30):
 
         if str(qd_info.get('HAS_QD', '')) == '1':
             return 2, '今日已打卡（%s，%s）' % (
-                qd_info.get('DKSJ', ''), qd_info.get('QDDZ', '')), data
+                qd_info.get('DKSJ', ''), _format_place(qd_info.get('QDDZ', ''))), data
         if str(config.get('IN_TIME', '')) != '1':
             return 0, '当前不在打卡时间段（%s-%s）' % (
                 config.get('DKKSSJ', '?'), config.get('DKJSSJ', '?')), data
@@ -332,13 +383,27 @@ def check_in_xgdt(username, password, headless=False, timeout=30):
         if str(((data2.get('QD_INFO') or {}).get('HAS_QD', ''))) == '1':
             return 1, '打卡成功（%s，%s）' % (
                 (data2.get('QD_INFO') or {}).get('DKSJ', ''),
-                (data2.get('QD_INFO') or {}).get('QDDZ', '')), data2
+                _format_place((data2.get('QD_INFO') or {}).get('QDDZ', ''))), data2
         return 4, '提交后未查到打卡记录，请手动确认', data2
     except Exception as exc:
         return 4, '浏览器流程异常：%s: %s' % (type(exc).__name__, exc), None
     finally:
         if browser:
             browser.close()
+
+
+def check_in_xgdt(username, password, headless=False, timeout=30,
+                  max_attempts=DEFAULT_CHECKIN_ATTEMPTS):
+    """学工平台查寝打卡（浏览器/网络瞬时失败自动重试）。返回 (code, message, data)。"""
+    code, msg, data = 4, '未执行', None
+    for attempt in range(1, max_attempts + 1):
+        code, msg, data = _check_in_xgdt_once(
+            username, password, headless=headless, timeout=timeout)
+        if code not in (4, 6) or attempt >= max_attempts:
+            return code, msg, data
+        print('  [流程重试 %d/%d] %s' % (attempt, max_attempts, msg), flush=True)
+        time.sleep(2.0 * attempt)
+    return code, msg, data
 
 
 def _free_port(start=9345):
@@ -365,5 +430,9 @@ if __name__ == '__main__':
     code, msg, _data = check_in_xgdt(user, pwd)
     print('返回码: %s' % code)
     print(msg)
+    if code == 0:
+        print('⚠️ 注意：本次未完成打卡（若在 21:00–23:30 窗口内遇到此提示，请检查学校是否调整了时间或入口）。')
+        if os.getenv('FAIL_ON_OUT_OF_WINDOW', '').strip() == '1':
+            raise SystemExit(1)
     if code not in (0, 1, 2):
         raise SystemExit(1)
