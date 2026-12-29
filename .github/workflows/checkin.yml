@@ -2,6 +2,10 @@ name: 自动签到
 
 on:
   workflow_dispatch:  # 支持手动触发（cron-job.org 外部定时调用）
+  schedule:
+    # GitHub Actions 使用 UTC；以下时间对应北京时间 21:05–23:25，共 8 次尝试。
+    - cron: '5,25,45 13,14 * * *'
+    - cron: '5,25 15 * * *'
 
 jobs:
   checkin:
